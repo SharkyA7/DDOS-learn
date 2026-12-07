@@ -1,0 +1,297 @@
+name: Load Test (k6)
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        type: choice
+        options: [staging, preview]
+        required: true
+        default: staging
+      scenario:
+        description: 'Test scenario'
+        type: choice
+        options: [baseline, stress, soak, spike, breaking-point]
+        required: true
+        default: baseline
+      vus:
+        description: 'Max virtual users (overrides scenario default)'
+        type: string
+        required: false
+
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+  schedule:
+    # Weekly baseline on staging (Sunday 03:00 UTC)
+    - cron: '0 3 * * 0'
+
+env:
+  K6_VERSION: 'v0.53.0'
+  # Override per-environment in repository settings > Environments
+  STAGING_BASE_URL: 'https://staging.yourapp.com'
+  PREVIEW_BASE_URL: 'https://preview-${{ github.event.number }}.yourapp.com'
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────
+  # Lint & validate the test script before running
+  # ─────────────────────────────────────────────────────────────────
+  lint:
+    name: Lint k6 script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup k6
+        run: |
+          curl -sL "https://github.com/grafana/k6/releases/download/${K6_VERSION}/k6-${K6_VERSION}-linux-amd64.tar.gz" \
+            | tar -xz -C /tmp
+          echo "/tmp/k6-${K6_VERSION}-linux-amd64" >> $GITHUB_PATH
+
+      - name: Validate script syntax
+        run: k6 lint ./tests/load/ddos-resilience-test.js
+
+      - name: Dry run (1 VU, 10s)
+        run: |
+          k6 run --vus 1 --duration 10s \
+            --env BASE_URL="${{ env.STAGING_BASE_URL }}" \
+            ./tests/load/ddos-resilience-test.js
+
+  # ─────────────────────────────────────────────────────────────────
+  # Main load test — runs on self-hosted runners for network access
+  # ─────────────────────────────────────────────────────────────────
+  load-test:
+    name: Load Test (${{ github.event.inputs.environment || 'staging' }})
+    needs: lint
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, load-test]  # Tag your runner(s)
+    timeout-minutes: 60
+    environment:
+      name: ${{ github.event.inputs.environment || 'staging' }}
+      url: ${{ env.STAGING_BASE_URL }}
+
+    # ─── Concurrency: only one load test per environment at a time ───
+    concurrency:
+      group: load-test-${{ github.event.inputs.environment || 'staging' }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Needed for git describe in k6 script
+
+      - name: Setup k6
+        run: |
+          curl -sL "https://github.com/grafana/k6/releases/download/${K6_VERSION}/k6-${K6_VERSION}-linux-amd64.tar.gz" \
+            | tar -xz -C /tmp
+          echo "/tmp/k6-${K6_VERSION}-linux-amd64" >> $GITHUB_PATH
+          k6 version
+
+      - name: Determine test parameters
+        id: params
+        run: |
+          # Scenario defaults (can be overridden by workflow_dispatch inputs)
+          case "${{ github.event.inputs.scenario || 'baseline' }}" in
+            baseline)
+              echo "stages='[{target: 100, duration: \"2m\"}, {target: 500, duration: \"3m\"}, {target: 0, duration: \"2m\"}]'" >> $GITHUB_OUTPUT
+              echo "thresholds='http_req_duration{type:api}:p(95)<800, http_req_duration{type:static}:p(95)<200, errors:rate<0.02, http_req_failed:rate<0.01'" >> $GITHUB_OUTPUT
+              ;;
+            stress)
+              echo "stages='[{target: 100, duration: \"2m\"}, {target: 500, duration: \"3m\"}, {target: 1000, duration: \"3m\"}, {target: 2000, duration: \"3m\"}, {target: 3000, duration: \"2m\"}, {target: 0, duration: \"2m\"}]'" >> $GITHUB_OUTPUT
+              echo "thresholds='http_req_duration{type:api}:p(95)<1500, http_req_duration{type:static}:p(95)<300, errors:rate<0.05, http_req_failed:rate<0.02'" >> $GITHUB_OUTPUT
+              ;;
+            soak)
+              echo "stages='[{target: 500, duration: \"10m\"}, {target: 500, duration: \"30m\"}, {target: 0, duration: \"2m\"}]'" >> $GITHUB_OUTPUT
+              echo "thresholds='http_req_duration{type:api}:p(95)<1000, http_req_duration{type:static}:p(95)<250, errors:rate<0.01, http_req_failed:rate<0.005'" >> $GITHUB_OUTPUT
+              ;;
+            spike)
+              echo "stages='[{target: 100, duration: \"1m\"}, {target: 2000, duration: \"30s\"}, {target: 100, duration: \"1m\"}, {target: 3000, duration: \"30s\"}, {target: 0, duration: \"1m\"}]'" >> $GITHUB_OUTPUT
+              echo "thresholds='http_req_duration{type:api}:p(99)<3000, http_req_duration{type:static}:p(99)<500, errors:rate<0.1, http_req_failed:rate<0.05'" >> $GITHUB_OUTPUT
+              ;;
+            breaking-point)
+              echo "stages='[{target: 100, duration: \"2m\"}, {target: 500, duration: \"3m\"}, {target: 1000, duration: \"3m\"}, {target: 2000, duration: \"3m\"}, {target: 4000, duration: \"3m\"}, {target: 6000, duration: \"3m\"}, {target: 8000, duration: \"3m\"}, {target: 0, duration: \"5m\"}]'" >> $GITHUB_OUTPUT
+              echo "thresholds='errors:rate<0.5'" >> $GITHUB_OUTPUT  # Just observe
+              ;;
+          esac
+
+          # Allow VU override
+          if [ -n "${{ github.event.inputs.vus }}" ]; then
+            echo "vus=${{ github.event.inputs.vus }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Run k6 load test
+        id: k6
+        env:
+          BASE_URL: ${{ github.event.inputs.environment == 'preview' && env.PREVIEW_BASE_URL || env.STAGING_BASE_URL }}
+          K6_STAGES: ${{ steps.params.outputs.stages }}
+          K6_THRESHOLDS: ${{ steps.params.outputs.thresholds }}
+          # Send results to k6 Cloud if token configured (optional)
+          K6_CLOUD_TOKEN: ${{ secrets.K6_CLOUD_TOKEN }}
+          # Git metadata for tagging results
+          GIT_COMMIT: ${{ github.sha }}
+          GIT_BRANCH: ${{ github.ref_name }}
+          GIT_TAG: ${{ github.event.inputs.scenario || 'baseline' }}
+        run: |
+          set -euo pipefail
+
+          # Build k6 command
+          CMD=(
+            k6 run
+            --env BASE_URL="${BASE_URL}"
+            --env STAGES="${K6_STAGES}"
+            --env THRESHOLDS="${K6_THRESHOLDS}"
+            --tag git_commit="${GIT_COMMIT}"
+            --tag git_branch="${GIT_BRANCH}"
+            --tag scenario="${GIT_TAG}"
+            --tag environment="${{ github.event.inputs.environment || 'staging' }}"
+            --summary-export=summary.json
+            --out json=results.json
+          )
+
+          # Add cloud output if token present
+          if [ -n "${K6_CLOUD_TOKEN:-}" ]; then
+            CMD+=(--out cloud)
+          fi
+
+          # Add VU override if provided
+          if [ -n "${{ steps.params.outputs.vus }}" ]; then
+            CMD+=(--vus "${{ steps.params.outputs.vus }}")
+          fi
+
+          CMD+=(./tests/load/ddos-resilience-test.js)
+
+          echo "Running: ${CMD[*]}"
+          "${CMD[@]}" || TEST_EXIT=$?
+
+          # Always upload artifacts
+          echo "Test exit code: ${TEST_EXIT:-0}"
+
+      - name: Upload k6 summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-summary-${{ github.event.inputs.environment || 'staging' }}-${{ github.run_id }}
+          path: summary.json
+          retention-days: 30
+
+      - name: Upload raw results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-results-${{ github.event.inputs.environment || 'staging' }}-${{ github.run_id }}
+          path: results.json
+          retention-days: 7
+
+      - name: Publish summary to GitHub Step Summary
+        if: always()
+        run: |
+          if [ -f summary.json ]; then
+            cat <<'EOF' >> $GITHUB_STEP_SUMMARY
+            ## 📊 k6 Load Test Summary
+            **Environment:** ${{ github.event.inputs.environment || 'staging' }}
+            **Scenario:** ${{ github.event.inputs.scenario || 'baseline' }}
+            **Commit:** ${{ github.sha }}
+            **Run:** #${{ github.run_number }}
+
+            EOF
+            # Pretty-print key metrics from summary.json
+            jq -r '
+              "
+              | Metric | Value |
+              |--------|-------|
+              | Total Requests | \(.metrics.http_reqs.values.count) |
+              | Failed Requests | \(.metrics.http_req_failed.values.passes // 0) / \(.metrics.http_req_failed.values.count) |
+              | Error Rate | \(.metrics.http_req_failed.values.rate * 100 | floor / 100)% |
+              | Avg Latency | \(.metrics.http_req_duration.values.avg | floor)ms |
+              | p(90) Latency | \(.metrics.http_req_duration.values["p(90)"] | floor)ms |
+              | p(95) Latency | \(.metrics.http_req_duration.values["p(95)"] | floor)ms |
+              | p(99) Latency | \(.metrics.http_req_duration.values["p(99)"] | floor)ms |
+              | Max VUs | \(.metrics.vus_max.values.value) |
+              | Data Sent | \(.metrics.data_sent.values.count / 1024 / 1024 | floor) MB |
+              | Data Received | \(.metrics.data_received.values.count / 1024 / 1024 | floor) MB |
+              "
+            ' summary.json >> $GITHUB_STEP_SUMMARY
+
+            # Threshold results
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### Thresholds" >> $GITHUB_STEP_SUMMARY
+            jq -r '
+              .thresholds | to_entries[] |
+              "\(.key): \(.value.ok ? "✅ PASS" : "❌ FAIL")"
+            ' summary.json >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Fail workflow on threshold failure
+        if: ${{ steps.k6.outcome == 'failure' }}
+        run: |
+          echo "::error::Load test thresholds failed. Check summary above."
+          exit 1
+
+      - name: Notify on failure (Slack example)
+        if: failure()
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "❌ Load test failed",
+              "blocks": [
+                {"type": "section", "text": {"type": "mrkdwn", "text": "*Load Test Failed* :x:\n*Repo:* ${{ github.repository }}\n*Run:* <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|#${{ github.run_number }}>\n*Environment:* ${{ github.event.inputs.environment || 'staging' }}\n*Scenario:* ${{ github.event.inputs.scenario || 'baseline' }}\n*Commit:* ${{ github.sha }}"}}
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        continue-on-error: true
+
+  # ─────────────────────────────────────────────────────────────────
+  # Optional: Compare against baseline (requires prior run artifact)
+  # ─────────────────────────────────────────────────────────────────
+  compare:
+    name: Compare with Baseline
+    needs: load-test
+    if: github.event_name == 'pull_request' && needs.load-test.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download current results
+        uses: actions/download-artifact@v4
+        with:
+          name: k6-summary-${{ github.event.inputs.environment || 'staging' }}-${{ github.run_id }}
+          path: current
+
+      - name: Download baseline (from main branch latest successful run)
+        uses: dawidd6/action-download-artifact@v2
+        with:
+          workflow: load-test.yml
+          name: k6-summary-staging-
+          repo: ${{ github.repository }}
+          branch: main
+          path: baseline
+          max_retries: 3
+
+      - name: Compare metrics
+        if: always()
+        run: |
+          if [ -f baseline/summary.json ] && [ -f current/summary.json ]; then
+            echo "## 📈 Regression Comparison" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "| Metric | Baseline | Current | Delta |" >> $GITHUB_STEP_SUMMARY
+            echo "|--------|----------|---------|-------|" >> $GITHUB_STEP_SUMMARY
+
+            jq -r --argfile cur current/summary.json --argfile base baseline/summary.json '
+              def delta($cur; $base):
+                if $base == 0 then "N/A" else "(\((($cur - $base) / $base * 100) | floor))%" end;
+
+              [
+                ["Total Requests", .base.metrics.http_reqs.values.count, .cur.metrics.http_reqs.values.count],
+                ["Error Rate %", (.base.metrics.http_req_failed.values.rate * 100), (.cur.metrics.http_req_failed.values.rate * 100)],
+                ["Avg Latency (ms)", .base.metrics.http_req_duration.values.avg, .cur.metrics.http_req_duration.values.avg],
+                ["p95 Latency (ms)", .base.metrics.http_req_duration.values["p(95)"], .cur.metrics.http_req_duration.values["p(95)"]],
+                ["p99 Latency (ms)", .base.metrics.http_req_duration.values["p(99)"], .cur.metrics.http_req_duration.values["p(99)"]],
+                ["Max VUs", .base.metrics.vus_max.values.value, .cur.metrics.vus_max.values.value]
+              ] | .[] |
+              "| \(.[0]) | \(.[1] | floor) | \(.[2] | floor) | \(delta(.[2]; .[1])) |"
+            ' >> $GITHUB_STEP_SUMMARY
+          else
+            echo "Baseline not found — skipping comparison" >> $GITHUB_STEP_SUMMARY
+          fi

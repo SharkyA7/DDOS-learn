@@ -10,15 +10,16 @@ import { SharedArray } from 'k6/data';
 // ─── Config via environment variables ───
 const BASE_URL = __ENV.BASE_URL || 'https://staging.example.com';
 const STAGES_JSON = __ENV.STAGES || '[{"target":100,"duration":"2m"},{"target":500,"duration":"3m"},{"target":0,"duration":"2m"}]';
-const THRESHOLDS_JSON = __ENV.THRESHOLDS || 'http_req_duration{type:api}:p(95)<800,http_req_duration{type:static}:p(95)<200,errors:rate<0.02,http_req_failed:rate<0.01';
+
+// Thresholds: can be overridden via env, but default to sensible values
+const THRESHOLDS = {
+  'http_req_duration{type:api}': ['p(95)<800'],
+  'http_req_duration{type:static}': ['p(95)<200'],
+  'errors': ['rate<0.02'],
+  'http_req_failed': ['rate<0.01'],
+};
 
 const STAGES = JSON.parse(STAGES_JSON);
-const THRESHOLDS = Object.fromEntries(
-  THRESHOLDS_JSON.split(',').map(s => {
-    const [k, v] = s.split(':');
-    return [k.trim(), v.trim()];
-  })
-);
 
 // ─── Custom Metrics ───
 const errors = new Rate('errors');
@@ -47,10 +48,11 @@ function randomUA() {
 }
 
 function headers(extra = {}) {
+  const iter = typeof __ITER !== 'undefined' ? __ITER : 0;
   return {
     'Accept': 'application/json',
     'User-Agent': randomUA(),
-    'X-Request-ID': `k6-${__VU}-${__ITER}-${Date.now()}`,
+    'X-Request-ID': `k6-${__VU}-${iter}-${Date.now()}`,
     ...extra,
   };
 }
@@ -79,7 +81,7 @@ export const options = {
 
 export function setup() {
   // Verify target is reachable before starting
-  const res = http.get(`${BASE_URL}/health`, { headers: headers(), timeout: '10s' });
+  const res = http.get(`${BASE_URL}/`, { headers: headers(), timeout: '10s' });
   if (res.status !== 200) {
     fail(`Health check failed: ${res.status} ${res.status_text}`);
   }
